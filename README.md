@@ -8,6 +8,10 @@
 **A shared, fail-closed "may I run this?" checklist for AI agents and people sharing one machine,
 built on JSON files in Git.**
 
+![Terminal recording: coordledger's gate answers NO for agent-a's deploy and lists the three unmet checks](https://raw.githubusercontent.com/javadzareei/coordledger/main/docs/demo/quickstart.gif)
+
+<sub>A real run of the offline quick start on the repository's synthetic example data. To redraw it after a change, run `vhs docs/demo/quickstart.tape` from the repository root ([VHS](https://github.com/charmbracelet/vhs)).</sub>
+
 It helps cooperating agents avoid stepping on each other. It is not access control: anyone who can
 write to the ledger can change what the gate sees.
 
