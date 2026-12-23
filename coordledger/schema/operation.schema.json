@@ -154,6 +154,40 @@
         "failed"
       ]
     },
+    "holder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["participant", "host", "pid", "process_start", "claim_id"],
+      "description": "Written by start: who holds the claim, so a claim whose holder is gone can be found (stale) and cancelled (release-stale). Not part of the reviewed plan.",
+      "properties": {
+        "participant": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "The operation owner"
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Host name of the machine that ran start"
+        },
+        "pid": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Process that holds the claim"
+        },
+        "process_start": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Start time of that process in epoch seconds, to tell a reused process id apart"
+        },
+        "claim_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "Random id of this claim"
+        }
+      }
+    },
     "evidence": {
       "type": "object",
       "additionalProperties": false,

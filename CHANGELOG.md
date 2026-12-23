@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `start` records who holds a claim (`holder`: participant, host, process id, the process's start time, claim id). `pending` and `review` show it. It is not part of the reviewed plan, so existing approvals stay valid. Older coordledger versions refuse records with this field, so update every participant before the first `start`.
+- `coordledger stale` lists active claims whose holder is provably gone: the process on the same host ended or its id was reused, or on another host neither a heartbeat nor a status change came within `--max-age-s`. It says `UNKNOWN` when it cannot decide.
+- `coordledger release-stale <op>` cancels the owner's stale claim under the ledger lock, only when the check still holds, and records who released it and why in `evidence/<op>.json`. It never touches a claim whose holder is alive.
+
 ## 0.5.0 (2026-12-23)
 
 Claude Code can now ask the gate by itself before a risky command, and an operation that runs longer than planned keeps blocking. Before you upgrade, close operations that have ended: a record that somebody forgot to close now blocks the others' overlapping work if either of the two operations is shared. Before you add the first `[[guard]]` to a ledger, update every participant, because 0.4.0 and older stop with `unknown configuration key(s): guard`.
