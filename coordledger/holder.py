@@ -60,8 +60,9 @@ def probe_process(pid: int) -> str:
 
 
 def _linux_start_time(pid: int) -> int | None:
+    stat_path = os.path.join("/proc", str(int(pid)), "stat")  # an integer only, never a path from a record
     try:
-        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
+        with open(stat_path, encoding="ascii", errors="replace") as handle:
             stat = handle.read()
         with open("/proc/stat", encoding="ascii", errors="replace") as handle:
             boot = next(int(line.split()[1]) for line in handle if line.startswith("btime "))
@@ -80,7 +81,7 @@ def _linux_start_time(pid: int) -> int | None:
 def _ps_start_time(pid: int) -> int | None:
     try:
         out = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
+            ["ps", "-o", "lstart=", "-p", str(int(pid))],
             capture_output=True, text=True, timeout=5, check=False,
             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
         )

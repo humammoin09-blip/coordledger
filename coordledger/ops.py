@@ -1123,6 +1123,8 @@ def release_stale(
         raise LedgerOperationError("--by must name who releases the claim", exit_code=2)
     if max_age_s < 0:
         raise LedgerOperationError("max age must be a non-negative number of seconds", exit_code=2)
+    if not isinstance(op_id, str) or not valid_operation_id(op_id):
+        raise LedgerOperationError(f"invalid operation id {op_id!r}", exit_code=2)
     root = Path(ledger_root)
     with _lock_ledger(root, require_process_lock=True):
         cfg = load_config(root, config_path=config_path)
@@ -1146,7 +1148,11 @@ def release_stale(
                 f"{op_id} has another claim now (claim id {recorded.get('claim_id')}); look again",
                 exit_code=1,
             )
-        if (root / "evidence" / f"{op_id}.json").exists():
+        evidence_file = root / "evidence" / f"{op_id}.json"
+        path_err = _check_ledger_path(root, evidence_file)
+        if path_err is not None:
+            raise LedgerOperationError(path_err, exit_code=1)
+        if evidence_file.exists():
             raise LedgerOperationError(f"evidence/{op_id}.json already exists; nothing released", exit_code=1)
         when = dt.datetime.now(dt.UTC).timestamp() if now is None else now
         verdict = _assess_operation(
