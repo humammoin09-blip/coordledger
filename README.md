@@ -205,6 +205,9 @@ Common flags (accepted either before or after the subcommand):
 
 ### Abandoned claims
 
+> New in 0.6.0. Update **every** participant, and the version your CI installs, before the first `start` with 0.6.0:
+> older versions refuse a ledger with a `holder` field, and their gate says NO to every operation.
+
 `start` writes who holds the claim into the operation: `holder` with the participant, the host
 name, the kernel's boot id and process-id namespace, the holding process with its start in clock
 ticks since boot, and a random `claim_id`. The holding process is the one named with `--holder-pid`
@@ -256,7 +259,7 @@ it again.
 
 ### Planned windows
 
-`windows` shows every announced and started operation by planned start, so a clash is visible
+New in 0.6.0. `windows` shows every announced and started operation by planned start, so a clash is visible
 before anyone announces, not only at the gate:
 
 ```console
