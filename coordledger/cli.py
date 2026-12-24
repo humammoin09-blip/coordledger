@@ -570,6 +570,19 @@ def _warn_about_overlaps(ledger: str, rel: str, cfg: Any) -> None:
             "the gate will not run the two at the same time",
             file=sys.stderr,
         )
+    for other_id in by_id.get(op_id, {}).get("conflicts", []):
+        other = by_id[other_id]
+        print(
+            f"warning: declared conflict with {other_id} (owner {other['owner']}, "
+            f"{other['status']}, {other['start']} to {other['end']}); "
+            "the gate will not start one while the other is active",
+            file=sys.stderr,
+        )
+    for other_id in by_id.get(op_id, {}).get("unknown_conflicts", []):
+        print(
+            f"warning: conflicts_with names {other_id}, which is not in the ledger",
+            file=sys.stderr,
+        )
 
 
 def _cmd_ack(args: argparse.Namespace) -> int:
@@ -817,6 +830,7 @@ def _cmd_windows(args: argparse.Namespace) -> int:
         payload: dict[str, Any] = {
             "windows": windows,
             "overlapping": sum(1 for w in windows if w["overlaps"]),
+            "conflicting": sum(1 for w in windows if w["conflicts"] or w["unknown_conflicts"]),
         }
         if invalid:
             payload["errors"] = [{"path": rel, "errors": errs} for rel, errs in invalid]
@@ -832,6 +846,9 @@ def _cmd_windows(args: argparse.Namespace) -> int:
             )
             if w["overlaps"]:
                 line += f"  OVERLAPS {', '.join(w['overlaps'])}"
+            named = w["conflicts"] + [f"{other} (unknown)" for other in w["unknown_conflicts"]]
+            if named:
+                line += f"  CONFLICTS {', '.join(named)}"
             print(line)
         if not windows:
             print("no planned windows")
