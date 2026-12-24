@@ -975,8 +975,7 @@ def find_pending(
             and not has_conflict
             and _approval_plan_error(my_ack, plan_digest(op)) is None
         )
-        pending.append(
-            {
+        entry = {
                 "id": op_id,
                 "owner": owner,
                 "kind": op.get("kind"),
@@ -986,8 +985,10 @@ def find_pending(
                 "acked": is_approved,
                 "ack": my_ack.get("ack") if my_ack is not None else None,
                 "conflict": conflict_text,
-            }
-        )
+        }
+        if isinstance(op.get("holder"), dict):
+            entry["holder"] = op["holder"]
+        pending.append(entry)
 
     return pending
 
