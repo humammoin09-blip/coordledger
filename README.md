@@ -202,24 +202,28 @@ Common flags (accepted either before or after the subcommand):
 ### Abandoned claims
 
 `start` writes who holds the claim into the operation: `holder` with the participant, the host
-name, the holding process and its start time, and a random `claim_id`. The holding process is
-`--holder-pid`, else `COORDLEDGER_HOLDER_PID`, else the process that ran `start` (its parent), such
-as the agent's shell. Give the long-running agent's process id when each command runs in a new
-shell. `pending` and `review` print the holder; the field is not part of the reviewed plan, so
-approvals stay valid and the gate is unchanged.
+name, the kernel's boot id and process-id namespace, the holding process with its start in clock
+ticks since boot, and a random `claim_id`. The holding process is the one named with `--holder-pid`
+or `COORDLEDGER_HOLDER_PID`, such as the agent's own process; without one it is `null`, because the
+process that ran `start` is often a shell that ends at once. `pending` and `review` print the holder.
+The field is not part of the reviewed plan, so approvals stay valid and the gate is unchanged.
 
 ```console
+$ COORDLEDGER_HOLDER_PID=$AGENT_PID coordledger start agent-a-20300101-db --as agent-a
 $ coordledger stale --ledger "$LEDGER"
 STALE agent-a-20300101-db owner=agent-a holder=box-1:4242 claim=3f2a...: process 4242 on box-1 is gone
 $ coordledger release-stale agent-a-20300101-db --as agent-a --by ops-lead --claim-id 3f2a... --note "agent crashed"
 ```
 
-A claim counts as stale only when that is provable. On the host that holds it: the process is
-gone, or its process id now belongs to a process that started at another time. On any other host,
-and for records written before this field existed: no heartbeat in `status/<owner>.json` and no
-status change for longer than `--max-age-s` (default 21600 seconds). A live process is never stale,
-however old the claim. When coordledger cannot decide (no permission to see the process, an
-unreadable start time or heartbeat) it says `UNKNOWN` and nothing may be released.
+A claim counts as stale only when that is provable. When a holding process was named and `stale`
+runs under the same boot id and pid namespace (a host name does not identify a machine, and a process
+id means something only in its own namespace): the process is gone, or its id now belongs to a process
+that started at another tick. A process that still runs is never stale, however old the claim. In
+every other case, also for records written before this field existed, only age counts: no heartbeat in
+`status/<owner>.json` and no status change for longer than `--max-age-s` (default 21600 seconds), and
+never before the planned window has ended. A claim that is stale by age only says so, because its
+holder may still run. When coordledger cannot decide (no permission to see the process, an unreadable
+start or heartbeat) it says `UNKNOWN` and nothing may be released.
 
 `release-stale` runs under the same lock as `start` and judges the holder again. It refuses unless
 you are the operation's owner (only the owner writes `ops/<owner>/`, so a person or a restarted

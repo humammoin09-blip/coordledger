@@ -400,7 +400,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--holder-pid",
         type=int,
         default=None,
-        help=f"Process that holds the claim (default: ${ENV_HOLDER_PID}, else the process that runs start)",
+        help=f"Process that holds the claim, such as the agent (default: ${ENV_HOLDER_PID}, else none)",
     )
     p_start.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
 

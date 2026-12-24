@@ -44,7 +44,6 @@ from coordledger.check import (
     _local_datetime,
     _parse_timestamp_datetime,
     load_config,
-    load_json,
     parse_timestamp,
     plan_digest,
     valid_operation_id,
@@ -60,6 +59,7 @@ from coordledger.gate import (
     check_gate,
     find_pending,
     load_operation,
+    load_sync_from_heartbeat,
     validate_ledger,
 )
 
@@ -948,9 +948,9 @@ def start_operation(
 ) -> dict[str, Any]:
     """Check and claim a ready operation under the local ledger writer lock.
 
-    The ``started`` record names its holder: participant, host name, holding process (``holder_pid``,
-    else ``COORDLEDGER_HOLDER_PID``, else the parent process), that process's start time and a
-    random claim id, so ``coordledger stale`` can later tell whether the holder is gone.
+    The ``started`` record names its holder: participant, host name, boot id and pid namespace, the
+    holding process (``holder_pid``, else ``COORDLEDGER_HOLDER_PID``, else none) with its start in
+    clock ticks, and a random claim id, so ``coordledger stale`` can later tell whether it is gone.
 
     When the ledger sets ``claim_push = true`` (or ``push`` is passed), the ``started`` record is
     also committed and pushed to ``claim_remote``. An unverified timeout returns NO and retains
@@ -1028,34 +1028,25 @@ def start_operation(
         return result
 
 
-def _heartbeat_time(root: Path, participant: str, config: LedgerConfig) -> tuple[str | None, str | None]:
-    """Return ``(at, problem)`` from ``status/<participant>.json``; a missing file is ``(None, None)``."""
-    path = root / "status" / f"{participant}.json"
-    path_err = _check_ledger_path(root, path)
-    if path_err is not None:
-        return None, path_err
-    try:
-        if not path.exists():
-            return None, None
-        record = load_json(path)
-    except (OSError, ValueError) as exc:
-        return None, str(exc)
-    errs = validate_heartbeat(record, config=config)
-    if errs:
-        return None, "; ".join(errs)
-    if record.get("participant") != participant:
-        return None, "participant mismatch"
-    return record.get("at"), None
+def _heartbeat_time(root: Path, participant: str, config: LedgerConfig) -> tuple[float | None, str | None]:
+    """Return ``(fetched_at, problem)`` from the owner's heartbeat; a missing file is ``(None, None)``."""
+    sync = load_sync_from_heartbeat(root, participant, config)
+    if sync.get("ok"):
+        return sync["fetched_at"], None
+    reason = str(sync.get("reason", "unreadable"))
+    if reason.startswith("heartbeat missing"):
+        return None, None
+    return None, reason
 
 
 def _assess_operation(
     root: Path, op: dict[str, Any], config: LedgerConfig, *, now: float, max_age_s: int,
-    probe: holder.Probe, start_time: holder.StartTime, host: str | None,
+    probe: holder.Probe, start_ticks: holder.StartTicks, identity: holder.Identity | None,
 ) -> dict[str, Any]:
     at, problem = _heartbeat_time(root, op["owner"], config)
     verdict = holder.assess(
         op, heartbeat_at=at, heartbeat_problem=problem, now=now, max_age_s=max_age_s,
-        probe=probe, start_time=start_time, host=host,
+        probe=probe, start_ticks=start_ticks, identity=identity,
     )
     entry = {"id": op["id"], "owner": op["owner"], "status": op.get("status"), **verdict}
     if isinstance(op.get("holder"), dict):
@@ -1071,8 +1062,8 @@ def find_stale(
     now: float | None = None,
     max_age_s: int = holder.DEFAULT_MAX_AGE_S,
     probe: holder.Probe = holder.probe_process,
-    start_time: holder.StartTime = holder.process_start_time,
-    host: str | None = None,
+    start_ticks: holder.StartTicks = holder.process_start_ticks,
+    identity: holder.Identity | None = None,
 ) -> list[dict[str, Any]]:
     """Judge the holder of every active (``started`` or ``in_progress``) operation. Reads only.
 
@@ -1091,7 +1082,8 @@ def find_stale(
         if f"ops/{dir_owner}/{stem}.json" in invalid or op.get("status") not in ACTIVE_STATUSES:
             continue
         found.append(_assess_operation(
-            root, op, cfg, now=when, max_age_s=max_age_s, probe=probe, start_time=start_time, host=host,
+            root, op, cfg, now=when, max_age_s=max_age_s, probe=probe, start_ticks=start_ticks,
+            identity=identity,
         ))
     return sorted(found, key=lambda item: item["id"])
 
@@ -1108,8 +1100,8 @@ def release_stale(
     now: float | None = None,
     max_age_s: int = holder.DEFAULT_MAX_AGE_S,
     probe: holder.Probe = holder.probe_process,
-    start_time: holder.StartTime = holder.process_start_time,
-    host: str | None = None,
+    start_ticks: holder.StartTicks = holder.process_start_ticks,
+    identity: holder.Identity | None = None,
 ) -> dict[str, Any]:
     """Cancel an active operation whose holder is provably gone, and record why in its evidence.
 
@@ -1156,7 +1148,8 @@ def release_stale(
             raise LedgerOperationError(f"evidence/{op_id}.json already exists; nothing released", exit_code=1)
         when = dt.datetime.now(dt.UTC).timestamp() if now is None else now
         verdict = _assess_operation(
-            root, op, cfg, now=when, max_age_s=max_age_s, probe=probe, start_time=start_time, host=host,
+            root, op, cfg, now=when, max_age_s=max_age_s, probe=probe, start_ticks=start_ticks,
+            identity=identity,
         )
         if verdict["verdict"] != holder.STALE:
             raise LedgerOperationError(

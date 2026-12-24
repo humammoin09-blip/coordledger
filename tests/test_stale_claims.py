@@ -42,12 +42,14 @@ def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def claimed(root: Path, *, pid: int | None = None, shared: bool = False) -> dict[str, Any]:
+def claimed(
+    root: Path, *, pid: int | None = None, shared: bool = False, window_s: int = 3600,
+) -> dict[str, Any]:
     """Init a ledger, announce a ready operation in an open window, and start it as agent-a."""
     init_ledger(root, ["agent-a", "agent-b"])
     announce_operation(
         root, "agent-a", op_id=OP, kind="deploy", title="Example deployment",
-        impact_scope="shared" if shared else "own_project", utc=_iso(NOW - 60), window_s=3600,
+        impact_scope="shared" if shared else "own_project", utc=_iso(NOW - 60), window_s=window_s,
         rollback="Restore previous revision", backup_ready=True, status="ready",
     )
     if shared:
@@ -70,24 +72,50 @@ def dead_pid() -> int:
 def test_start_records_holder_details(tmp_path: Path) -> None:
     op = claimed(tmp_path, pid=os.getpid())
     held = op["holder"]
-    assert set(held) == {"participant", "host", "pid", "process_start", "claim_id"}
+    assert set(held) == {"participant", "host", "boot_id", "pid_namespace", "pid", "start_ticks", "claim_id"}
     assert held["participant"] == "agent-a" and held["pid"] == os.getpid()
     assert held["host"] == holder_mod.socket.gethostname()
     assert len(held["claim_id"]) == 32
     if sys.platform.startswith("linux"):
-        assert held["process_start"] == holder_mod.process_start_time(os.getpid())
+        assert (held["boot_id"], held["pid_namespace"]) == holder_mod.local_identity()
+        assert held["start_ticks"] == holder_mod.process_start_ticks(os.getpid())
     assert all(not errs for _, errs in validate_ledger(tmp_path))
 
 
-def test_holder_pid_defaults_to_parent_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unnamed_holder_records_no_pid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(holder_mod.ENV_HOLDER_PID, raising=False)
-    assert holder_mod.holder_pid() == os.getppid()
+    assert holder_mod.holder_pid() is None
+    op = claimed(tmp_path)
+    assert op["holder"]["pid"] is None and op["holder"]["start_ticks"] is None
     monkeypatch.setenv(holder_mod.ENV_HOLDER_PID, "4242")
     assert holder_mod.holder_pid() == 4242
     assert holder_mod.holder_pid(7) == 7
     monkeypatch.setenv(holder_mod.ENV_HOLDER_PID, "-1")
     with pytest.raises(ValueError):
         holder_mod.holder_pid()
+
+
+def test_claim_from_a_shell_that_ended_is_not_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Coding agents run each command in a new shell; the parent of start ends at once.
+    monkeypatch.delenv(holder_mod.ENV_HOLDER_PID, raising=False)
+    init_ledger(tmp_path, ["agent-a", "agent-b"])
+    announce_operation(
+        tmp_path, "agent-a", op_id=OP, kind="deploy", title="Example deployment",
+        impact_scope="own_project", utc=_iso(NOW - 60), window_s=3600,
+        rollback="Restore previous revision", backup_ready=True, status="ready",
+    )
+    write_heartbeat(tmp_path, "agent-a")
+    after_window = NOW - 60 + 3600 + 10
+    script = f"{sys.executable} -m coordledger --ledger {tmp_path} --as agent-a start {OP}; true"
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)}
+    env.pop(holder_mod.ENV_HOLDER_PID, None)
+    assert subprocess.run(["bash", "-c", script], env=env, check=False).returncode == 0
+    assert load_json(tmp_path / "ops" / "agent-a" / f"{OP}.json")["holder"]["pid"] is None
+    # Judged after the window, so the age rule, not a process check, decides.
+    [entry] = find_stale(tmp_path, now=after_window)
+    assert entry["verdict"] == "recent" and "no holding process was named" in entry["reason"], entry
+    with pytest.raises(LedgerOperationError, match="holder is recent"):
+        release_stale(tmp_path, OP, by="ops-lead", participant="agent-a", now=after_window)
 
 
 def test_bad_holder_env_refuses_the_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -99,14 +127,19 @@ def test_bad_holder_env_refuses_the_claim(tmp_path: Path, monkeypatch: pytest.Mo
 
 def test_holder_is_validated_and_matches_the_schema(tmp_path: Path) -> None:
     op = claimed(tmp_path, pid=os.getpid())
+    op["holder"]["boot_id"] = "ccaf0edb-bb7a-4bec-9726-581d0e07116c"
+    op["holder"]["pid_namespace"] = "pid:[4026531836]"
+    op["holder"]["start_ticks"] = 12345
     validator = Draft202012Validator(load_schema("operation"))
     assert validate_operation(op) == [] and validator.is_valid(op)
     bad_values = {
         "claim_id": "XYZ",
         "participant": "agent-b",
         "pid": 0,
-        "process_start": -5,
+        "start_ticks": -5,
         "host": "",
+        "boot_id": "not-a-boot-id",
+        "pid_namespace": "net:[1]",
         "extra": 1,
     }
     for key, value in bad_values.items():
@@ -118,6 +151,9 @@ def test_holder_is_validated_and_matches_the_schema(tmp_path: Path) -> None:
     missing = json.loads(json.dumps(op))
     del missing["holder"]["claim_id"]
     assert validate_operation(missing) and not validator.is_valid(missing)
+    orphan = json.loads(json.dumps(op))
+    orphan["holder"]["pid"] = None
+    assert validate_operation(orphan)  # start_ticks without a pid
 
 
 def test_holder_is_not_part_of_the_reviewed_plan_and_gate_is_unchanged(tmp_path: Path) -> None:
@@ -146,19 +182,30 @@ def test_pending_and_review_show_the_holder(tmp_path: Path, capsys: pytest.Captu
 # ---- assess ---------------------------------------------------------------------------------------
 
 
-def op_with(holder: dict[str, Any] | None, updated: float = NOW) -> dict[str, Any]:
-    op: dict[str, Any] = {"id": OP, "owner": "agent-a", "status": "started", "updated_at": _iso(updated)}
+def op_with(holder: dict[str, Any] | None, updated: float = NOW, window_end: float = NOW - 3600) -> dict:
+    op: dict[str, Any] = {
+        "id": OP, "owner": "agent-a", "status": "started", "updated_at": _iso(updated),
+        "planned": {"utc": _iso(window_end - 600), "window_s": 600},
+    }
     if holder is not None:
         op["holder"] = holder
     return op
 
 
-HELD = {"participant": "agent-a", "host": HOST, "pid": 4242, "process_start": 1000, "claim_id": "a" * 32}
+BOOT = "ccaf0edb-bb7a-4bec-9726-581d0e07116c"
+NS = "pid:[4026531836]"
+HELD = {
+    "participant": "agent-a", "host": HOST, "boot_id": BOOT, "pid_namespace": NS,
+    "pid": 4242, "start_ticks": 1000, "claim_id": "a" * 32,
+}
 
 
-def judge(op: dict[str, Any], *, state: str = "exists", started: int | None = 1000, **kw: Any) -> dict:
+def judge(
+    op: dict[str, Any], *, state: str = "exists", ticks: int | None = 1000,
+    identity: tuple[str | None, str | None] = (BOOT, NS), **kw: Any,
+) -> dict:
     return holder_mod.assess(
-        op, now=NOW, host=HOST, probe=lambda pid: state, start_time=lambda pid: started, **kw
+        op, now=NOW, identity=identity, probe=lambda pid: state, start_ticks=lambda pid: ticks, **kw
     )
 
 
@@ -171,17 +218,42 @@ def test_dead_process_is_stale() -> None:
     assert result["verdict"] == "stale" and "4242" in result["reason"]
 
 
-def test_reused_pid_is_stale() -> None:
-    assert judge(op_with(HELD), started=5000)["verdict"] == "stale"
-    assert judge(op_with(HELD), started=1001)["verdict"] == "live"  # clock-tick rounding
+def test_reused_pid_is_stale_and_same_ticks_are_live() -> None:
+    assert judge(op_with(HELD), ticks=5000)["verdict"] == "stale"
+    assert judge(op_with(HELD), ticks=1000)["verdict"] == "live"
+
+
+def test_a_corrected_wall_clock_does_not_change_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Start ticks since boot are compared, not a time computed from btime, which moves with the clock.
+    if not sys.platform.startswith("linux"):
+        pytest.skip("start ticks are read from /proc")
+    ticks = holder_mod.process_start_ticks(os.getpid())
+    assert ticks is not None
+    held = {**HELD, "pid": os.getpid(), "start_ticks": ticks}
+    identity = holder_mod.local_identity()
+    held["boot_id"], held["pid_namespace"] = identity
+    later = holder_mod.assess(op_with(held), now=NOW + 5, identity=identity)
+    assert later["verdict"] == "live"
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [("00000000-0000-4000-8000-000000000000", NS), (BOOT, "pid:[1]"), (None, NS), (BOOT, None)],
+)
+def test_another_boot_or_namespace_uses_the_age_rule(identity: tuple[str | None, str | None]) -> None:
+    # Same host name, other machine or container: the missing process proves nothing there.
+    recent = judge(op_with(HELD, updated=NOW - 100), state="gone", identity=identity, max_age_s=3600)
+    assert recent["verdict"] == "recent"
+    old = judge(op_with(HELD, updated=NOW - 7200), state="gone", identity=identity, max_age_s=3600)
+    assert old["verdict"] == "stale" and "may still run" in old["reason"]
 
 
 @pytest.mark.parametrize(
     "kwargs",
     [
         {"state": "unknown"},
-        {"started": None},
-        {"held": {**HELD, "process_start": None}},
+        {"ticks": None},
+        {"held": {**HELD, "start_ticks": None}},
     ],
 )
 def test_undecidable_same_host_is_unknown(kwargs: dict[str, Any]) -> None:
@@ -189,21 +261,25 @@ def test_undecidable_same_host_is_unknown(kwargs: dict[str, Any]) -> None:
     assert judge(op_with(held), **kwargs)["verdict"] == "unknown"
 
 
-def test_other_host_uses_the_age_limit() -> None:
-    other = {**HELD, "host": "box-2"}
-    assert judge(op_with(other, updated=NOW - 100), max_age_s=3600)["verdict"] == "recent"
-    old = judge(op_with(other, updated=NOW - 7200), max_age_s=3600)
-    assert old["verdict"] == "stale" and "box-2" in old["reason"]
-    # A recent heartbeat keeps a claim with an old status change alive.
-    fresh = judge(op_with(other, updated=NOW - 7200), max_age_s=3600, heartbeat_at=_iso(NOW - 60))
+def test_age_rule_uses_heartbeat_and_status_change() -> None:
+    unnamed = {**HELD, "pid": None, "start_ticks": None}
+    assert judge(op_with(unnamed, updated=NOW - 100), max_age_s=3600)["verdict"] == "recent"
+    assert judge(op_with(unnamed, updated=NOW - 7200), max_age_s=3600)["verdict"] == "stale"
+    fresh = judge(op_with(unnamed, updated=NOW - 7200), max_age_s=3600, heartbeat_at=NOW - 60)
     assert fresh["verdict"] == "recent"
+
+
+def test_never_stale_by_age_while_the_window_is_open() -> None:
+    unnamed = {**HELD, "pid": None, "start_ticks": None}
+    open_window = op_with(unnamed, updated=NOW - 10**5, window_end=NOW + 3600)
+    result = judge(open_window, max_age_s=60)
+    assert result["verdict"] == "recent" and "window is still open" in result["reason"]
+    assert judge(op_with(None, updated=NOW - 10**5, window_end=NOW + 60), max_age_s=60)["verdict"] == "recent"
 
 
 def test_old_records_without_holder_use_the_age_limit() -> None:
     assert judge(op_with(None, updated=NOW - 100), max_age_s=3600)["verdict"] == "recent"
     assert judge(op_with(None, updated=NOW - 7200), max_age_s=3600)["verdict"] == "stale"
-    no_pid = judge(op_with({**HELD, "pid": None}, updated=NOW - 7200), max_age_s=3600)
-    assert no_pid["verdict"] == "stale"
     no_time = op_with(None)
     no_time["updated_at"] = "garbage"
     assert judge(no_time)["verdict"] == "unknown"
@@ -214,12 +290,12 @@ def test_unreadable_heartbeat_is_unknown_not_stale() -> None:
     assert result["verdict"] == "unknown"
 
 
-def test_probe_and_start_time_on_this_host() -> None:
+def test_probe_and_start_ticks_on_this_host() -> None:
     assert holder_mod.probe_process(os.getpid()) == "exists"
     assert holder_mod.probe_process(dead_pid()) == "gone"
     if sys.platform.startswith("linux"):
-        first = holder_mod.process_start_time(os.getpid())
-        assert first is not None and abs(first - holder_mod.process_start_time(os.getpid())) <= 1
+        first = holder_mod.process_start_ticks(os.getpid())
+        assert first is not None and first == holder_mod.process_start_ticks(os.getpid())
 
 
 # ---- stale and release-stale on a ledger -----------------------------------------------------------
